@@ -1,12 +1,16 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Item, contentUrl, fmtDuration, fmtSize, isImage, isVideo, thumbUrl } from "@/lib/client";
+import { Item, contentUrl, fmtDuration, fmtSize, isImage, isVideo, thumbUrl, viewUrl } from "@/lib/client";
 import { Icon } from "./Icon";
 import { ActionSheet, Group, Row, Sep, Sheet } from "./Sheet";
 
-export function Viewer({ items, index, setIndex, onClose, onDelete }: {
+export function Viewer({ items, total, onNearEnd, index, setIndex, onClose, onDelete }: {
   items: Item[];
+  /** Total number of items in this view, including pages not loaded yet. */
+  total: number;
+  /** Called when the user gets close to the last loaded item. */
+  onNearEnd: () => void;
   index: number;
   setIndex: (i: number) => void;
   onClose: () => void;
@@ -31,6 +35,11 @@ export function Viewer({ items, index, setIndex, onClose, onDelete }: {
     setLoaded(false);
     setIndex(i);
   }, [items.length, setIndex]);
+
+  // Fetch the next page before the user swipes past the last loaded item.
+  useEffect(() => {
+    if (index >= items.length - 6) onNearEnd();
+  }, [index, items.length, onNearEnd]);
 
   useEffect(() => {
     const k = (e: KeyboardEvent) => {
@@ -78,7 +87,7 @@ export function Viewer({ items, index, setIndex, onClose, onDelete }: {
     if (now - lastTap.current < 280) {
       if (tapTimer.current) clearTimeout(tapTimer.current);
       lastTap.current = 0;
-      if (!isImage(item.mime)) return;
+      if (!isImage(item.mime) && !item.needsPreview) return;
       if (zoomed) setZoom({ s: 1, x: 0, y: 0 });
       else {
         const r = (e.currentTarget as HTMLElement).getBoundingClientRect();
@@ -114,7 +123,7 @@ export function Viewer({ items, index, setIndex, onClose, onDelete }: {
               {date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" })}
             </p>
           </div>
-          <span className={`t-footnote ml-auto pr-3 ${video ? "text-white/60" : "text-label-2"}`}>{index + 1} / {items.length}</span>
+          <span className={`t-footnote ml-auto pr-3 ${video ? "text-white/60" : "text-label-2"}`}>{(index + 1).toLocaleString()} / {Math.max(total, items.length).toLocaleString()}</span>
         </div>
       </header>
 
@@ -129,7 +138,7 @@ export function Viewer({ items, index, setIndex, onClose, onDelete }: {
           <video key={item.id} src={contentUrl(item.id)} controls autoPlay playsInline preload="metadata"
             poster={item.hasThumb ? thumbUrl(item.id) : undefined}
             className="anim-fade max-h-full max-w-full" style={{ maxHeight: "calc(100dvh - 140px)" }} />
-        ) : isImage(item.mime) ? (
+        ) : isImage(item.mime) || item.needsPreview ? (
           <div key={item.id} className="relative flex size-full items-center justify-center"
             style={{ transform: `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.s})`, transition: touching ? "none" : "transform .35s var(--ease-ios)" }}>
             {item.hasThumb && !loaded && (
@@ -137,7 +146,7 @@ export function Viewer({ items, index, setIndex, onClose, onDelete }: {
               <img src={thumbUrl(item.id)} alt="" aria-hidden className="absolute max-h-full max-w-full object-contain" />
             )}
             {/* eslint-disable-next-line @next/next/no-img-element */}
-            <img src={contentUrl(item.id)} alt={item.name} draggable={false} onLoad={() => setLoaded(true)}
+            <img src={viewUrl(item)} alt={item.name} draggable={false} onLoad={() => setLoaded(true)}
               className={`relative max-h-full max-w-full object-contain transition-opacity duration-300 ${loaded ? "opacity-100" : "opacity-0"}`} />
             {!loaded && <span className="absolute size-6 animate-spin rounded-full border-2 border-label-3 border-t-label-2" />}
           </div>

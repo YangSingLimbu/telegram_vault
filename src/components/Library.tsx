@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Item, Me, Task, api, contentUrl, countLabel, dayLabel, fmtDuration, fmtSize, haptic, isImage, isVideo,
-  makeThumb, sendFile, thumbUrl,
+  Item, Me, Task, api, contentUrl, dayLabel, fmtDuration, fmtSize, haptic, isImage, isVideo,
+  makeThumb, sendFile, thumbUrl, viewUrl,
 } from "@/lib/client";
 import { Icon, IconName } from "./Icon";
 import { Segmented } from "./Segmented";
@@ -11,10 +11,25 @@ import { ActionSheet, Group, Hud, Row, Sep, Sheet } from "./Sheet";
 import { Viewer } from "./Viewer";
 
 type Filter = "all" | "photos" | "videos";
+type Summary = { photos: number; videos: number; photoBytes: number; videoBytes: number; unprotected: number };
+type Page = { items: Item[]; nextCursor: number | null; summary?: Summary };
+const PAGE = 120;
+
+function summaryLabel(p: number, v: number) {
+  const parts = [];
+  if (p) parts.push(`${p.toLocaleString()} ${p === 1 ? "Photo" : "Photos"}`);
+  if (v) parts.push(`${v.toLocaleString()} ${v === 1 ? "Video" : "Videos"}`);
+  return parts.join(", ");
+}
 
 export function Library({ onSignedOut }: { onSignedOut: () => void }) {
   const [items, setItems] = useState<Item[] | null>(null);
-  const [filter, setFilter] = useState<Filter>("all");
+  const [filter, setFilterState] = useState<Filter>("all");
+  const [summary, setSummary] = useState<Summary | null>(null);
+  const [cursor, setCursor] = useState<number | null>(null);
+  const [loadingMore, setLoadingMore] = useState(false);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const reqId = useRef(0);
   const [viewer, setViewer] = useState<number | null>(null);
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<Set<number>>(new Set());
@@ -42,15 +57,59 @@ export function Library({ onSignedOut }: { onSignedOut: () => void }) {
     else flash((e as Error).message, "exclamation");
   }, [flash, onSignedOut]);
 
-  const reload = useCallback(() => {
-    api<Item[]>("/api/files").then(setItems).catch(handleError);
-  }, [handleError]);
+  // ---------------------------------------------------------------- paging
+  const fetchPage = useCallback((f: Filter, after: number | null) =>
+    api<Page>(`/api/files?filter=${f}&limit=${PAGE}${after ? `&cursor=${after}` : ""}`), []);
+
+  /** First page for a filter (also used to pick up new uploads without losing scrolled pages). */
+  const refresh = useCallback((f: Filter, reset: boolean) => {
+    const id = ++reqId.current;
+    if (reset) { setItems(null); setCursor(null); }
+    fetchPage(f, null).then((d) => {
+      if (id !== reqId.current) return;
+      if (d.summary) setSummary(d.summary);
+      setItems((prev) => {
+        if (reset || !prev?.length) { setCursor(d.nextCursor); return d.items; }
+        const oldest = d.items.length ? d.items[d.items.length - 1].id : Infinity;
+        const older = prev.filter((x) => x.id < oldest);
+        if (!older.length) setCursor(d.nextCursor);
+        return [...d.items, ...older];
+      });
+    }).catch((e) => { if (id === reqId.current) handleError(e); });
+  }, [fetchPage, handleError]);
+
+  const loadMore = useCallback(() => {
+    if (loadingMore || cursor == null) return;
+    const id = reqId.current;
+    setLoadingMore(true);
+    fetchPage(filter, cursor).then((d) => {
+      if (id !== reqId.current) return;
+      setItems((prev) => {
+        const seen = new Set((prev || []).map((x) => x.id));
+        return [...(prev || []), ...d.items.filter((x) => !seen.has(x.id))];
+      });
+      setCursor(d.nextCursor);
+    }).catch(handleError).finally(() => setLoadingMore(false));
+  }, [cursor, fetchPage, filter, handleError, loadingMore]);
+
+  const reload = useCallback(() => refresh(filter, false), [refresh, filter]);
+  const setFilter = (f: Filter) => { setFilterState(f); setViewer(null); refresh(f, true); };
 
   useEffect(() => {
-    let off = false;
-    api<Item[]>("/api/files").then((d) => { if (!off) setItems(d); }).catch((e) => { if (!off) handleError(e); });
-    return () => { off = true; };
+    const id = ++reqId.current;
+    api<Page>(`/api/files?filter=all&limit=${PAGE}`)
+      .then((d) => { if (id === reqId.current) { setItems(d.items); setCursor(d.nextCursor); if (d.summary) setSummary(d.summary); } })
+      .catch((e) => { if (id === reqId.current) handleError(e); });
   }, [handleError]);
+
+  // Infinite scroll: load the next page well before the user reaches the bottom.
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el || cursor == null) return;
+    const io = new IntersectionObserver(([e]) => { if (e.isIntersecting) loadMore(); }, { rootMargin: "1500px 0px" });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [cursor, loadMore]);
 
   // Large title collapses into the navigation bar on scroll.
   useEffect(() => {
@@ -61,8 +120,8 @@ export function Library({ onSignedOut }: { onSignedOut: () => void }) {
     return () => io.disconnect();
   }, []);
 
-  const shown = useMemo(() => (items || []).filter((i) =>
-    filter === "all" || (filter === "videos" ? isVideo(i.mime) : !isVideo(i.mime))), [items, filter]);
+  const shown = useMemo(() => items || [], [items]);
+  const filterTotal = summary ? (filter === "photos" ? summary.photos : filter === "videos" ? summary.videos : summary.photos + summary.videos) : shown.length;
 
   const groups = useMemo(() => {
     const out: { label: string; entries: { item: Item; index: number }[] }[] = [];
@@ -162,6 +221,7 @@ export function Library({ onSignedOut }: { onSignedOut: () => void }) {
   const deleteIds = async (ids: number[]) => {
     for (const id of ids) await api(`/api/files/${id}`, { method: "DELETE" });
     setItems((xs) => (xs || []).filter((x) => !ids.includes(x.id)));
+    reload(); // refresh totals
   };
 
   const downloadSelected = async () => {
@@ -184,7 +244,8 @@ export function Library({ onSignedOut }: { onSignedOut: () => void }) {
     : selectedItems.every((i) => !isVideo(i.mime)) ? `${selected.size} ${selected.size === 1 ? "Photo" : "Photos"} Selected`
     : `${selected.size} Items Selected`;
 
-  const totalSize = (items || []).reduce((a, i) => a + i.size, 0);
+  const totalSize = summary ? summary.photoBytes + summary.videoBytes : 0;
+  const libraryLabel = summary ? summaryLabel(summary.photos, summary.videos) : "";
 
   return (
     <div className="min-h-dvh bg-bg">
@@ -208,7 +269,7 @@ export function Library({ onSignedOut }: { onSignedOut: () => void }) {
                 <Icon name="plus" size={16} strokeWidth={2.6} /> Add
               </button>
             )}
-            {items && items.length > 0 && (
+            {summary && summary.photos + summary.videos > 0 && (
               <button onClick={() => (selecting ? endSelect() : startSelect())}
                 className={`press h-[30px] rounded-full px-3 text-[15px] font-semibold ${selecting ? "bg-tint text-white" : "bg-fill text-tint"}`}>
                 {selecting ? "Done" : "Select"}
@@ -223,7 +284,7 @@ export function Library({ onSignedOut }: { onSignedOut: () => void }) {
         <div ref={titleRef} className="px-4 pb-2 pt-0.5 lg:px-0">
           <h1 className="t-large-title">{selecting ? selectionLabel : "Library"}</h1>
           <p className="t-subhead text-label-2">
-            {items == null ? " " : items.length ? `${countLabel(items)} · ${fmtSize(totalSize)}` : "No items"}
+            {!summary ? " " : libraryLabel ? `${libraryLabel} · ${fmtSize(totalSize)}` : "No items"}
           </p>
         </div>
 
@@ -234,7 +295,7 @@ export function Library({ onSignedOut }: { onSignedOut: () => void }) {
         )}
 
         {groups.map((g) => (
-          <section key={g.label} className="mt-3 first-of-type:mt-1">
+          <section key={g.label} className="mt-3 [contain-intrinsic-size:auto_600px] [content-visibility:auto] first-of-type:mt-1">
             <h2 className="t-headline px-4 pb-2 pt-1 lg:px-0">{g.label}</h2>
             <div className="grid grid-cols-3 gap-[2px] sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6 lg:gap-1 xl:grid-cols-7">
               {g.entries.map(({ item, index }) => (
@@ -246,10 +307,20 @@ export function Library({ onSignedOut }: { onSignedOut: () => void }) {
           </section>
         ))}
 
-        {shown.length > 0 && (
+        <div ref={sentinelRef} aria-hidden />
+        {cursor != null && (
+          <div className="flex justify-center py-8" aria-label="Loading more">
+            <span className="size-5 animate-spin rounded-full border-2 border-label-3 border-t-label-2" />
+          </div>
+        )}
+        {cursor == null && shown.length > 0 && summary && (
           <footer className="pb-4 pt-8 text-center">
-            <p className="t-subhead font-semibold">{countLabel(shown)}</p>
-            <p className="t-footnote mt-0.5 text-label-2">{fmtSize(shown.reduce((a, i) => a + i.size, 0))} stored in Telegram</p>
+            <p className="t-subhead font-semibold">
+              {filter === "photos" ? summaryLabel(summary.photos, 0) : filter === "videos" ? summaryLabel(0, summary.videos) : libraryLabel}
+            </p>
+            <p className="t-footnote mt-0.5 text-label-2">
+              {fmtSize(filter === "photos" ? summary.photoBytes : filter === "videos" ? summary.videoBytes : totalSize)} stored in Telegram
+            </p>
           </footer>
         )}
       </main>
@@ -290,7 +361,7 @@ export function Library({ onSignedOut }: { onSignedOut: () => void }) {
         onChange={(e) => { if (e.target.files) addFiles(e.target.files); e.target.value = ""; }} />
 
       {viewer !== null && shown[viewer] && (
-        <Viewer items={shown} index={viewer} setIndex={setViewer} onClose={() => setViewer(null)}
+        <Viewer items={shown} total={filterTotal} onNearEnd={loadMore} index={viewer} setIndex={setViewer} onClose={() => setViewer(null)}
           onDelete={async (it) => {
             try {
               const remaining = shown.length - 1;
@@ -325,7 +396,7 @@ export function Library({ onSignedOut }: { onSignedOut: () => void }) {
       )}
 
       {account && (
-        <AccountSheet items={items || []} onClose={() => setAccount(false)} flash={flash}
+        <AccountSheet summary={summary} onClose={() => setAccount(false)} flash={flash}
           onSignOut={async () => { await fetch("/api/logout", { method: "POST" }); onSignedOut(); }} />
       )}
 
@@ -352,7 +423,7 @@ function Tile({ item, selecting, selected, onOpen, onLongPress }: {
   const [failed, setFailed] = useState(false);
   const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const fired = useRef(false);
-  const src = item.hasThumb ? thumbUrl(item.id) : isImage(item.mime) ? contentUrl(item.id) : null;
+  const src = item.hasThumb ? thumbUrl(item.id) : isImage(item.mime) ? viewUrl(item) : null;
 
   const down = () => {
     fired.current = false;
@@ -518,17 +589,17 @@ function UploadsSheet({ tasks, onClose, onClear }: { tasks: Task[]; onClose: () 
 
 // ------------------------------------------------------------------ account
 
-function AccountSheet({ items, onClose, onSignOut, flash }: {
-  items: Item[]; onClose: () => void; onSignOut: () => void; flash: (t: string, i?: IconName) => void;
+function AccountSheet({ summary, onClose, onSignOut, flash }: {
+  summary: Summary | null; onClose: () => void; onSignOut: () => void; flash: (t: string, i?: IconName) => void;
 }) {
   const [me, setMe] = useState<Me | null>(null);
   const [backing, setBacking] = useState(false);
   const [confirmOut, setConfirmOut] = useState(false);
   useEffect(() => { api<Me>("/api/me").then(setMe).catch(() => {}); }, []);
 
-  const photos = items.filter((i) => !isVideo(i.mime)).length;
-  const videos = items.length - photos;
-  const unprotected = items.filter((i) => !i.backedUp).length;
+  const photos = summary?.photos ?? 0;
+  const videos = summary?.videos ?? 0;
+  const unprotected = summary?.unprotected ?? 0;
 
   const backup = async () => {
     setBacking(true);
@@ -558,7 +629,7 @@ function AccountSheet({ items, onClose, onSignOut, flash }: {
         <Sep inset={58} />
         <Row icon="video" iconBg="#ff9500" label="Videos" value={videos.toLocaleString()} />
         <Sep inset={58} />
-        <Row icon="cloud" iconBg="#5856d6" label="Storage Used" value={fmtSize(items.reduce((a, i) => a + i.size, 0))} />
+        <Row icon="cloud" iconBg="#5856d6" label="Storage Used" value={fmtSize((summary?.photoBytes ?? 0) + (summary?.videoBytes ?? 0))} />
         <Sep inset={58} />
         <Row icon="check" iconBg={unprotected ? "#ff9500" : "#34c759"} label="Backup Copies"
           value={unprotected ? `${unprotected} missing` : "All protected"} />

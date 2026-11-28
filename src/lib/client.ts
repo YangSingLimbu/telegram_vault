@@ -8,6 +8,7 @@ export type Item = {
   createdAt: string;
   hasThumb: boolean;
   duration: number | null;
+  needsPreview: boolean;
   parts: number;
   backedUp: boolean;
 };
@@ -27,6 +28,10 @@ export const isVideo = (m: string) => m.startsWith("video/");
 export const isImage = (m: string) => m.startsWith("image/");
 export const contentUrl = (id: number, dl = false) => `/api/files/${id}/content${dl ? "?download=1" : ""}`;
 export const thumbUrl = (id: number) => `/api/files/${id}/thumb`;
+/** What the viewer shows: a JPEG preview for HEIC, otherwise the original. */
+export const viewUrl = (item: { id: number; needsPreview?: boolean }) =>
+  item.needsPreview ? `/api/files/${item.id}/preview` : contentUrl(item.id);
+export const isHeicFile = (f: File) => /^image\/hei[cf]/i.test(f.type) || /\.(heic|heif)$/i.test(f.name);
 
 export function fmtSize(n: number) {
   if (n < 1000) return `${n} bytes`;
@@ -84,9 +89,11 @@ export async function makeThumb(file: File): Promise<{ blob: Blob | null; durati
     c.getContext("2d")!.drawImage(src, 0, 0, c.width, c.height);
     return new Promise<Blob | null>((res) => c.toBlob(res, "image/jpeg", 0.78));
   };
+  // Decoding a huge photo in a phone browser can crash the tab: the server makes those thumbnails.
+  if ((isImage(file.type) || isHeicFile(file)) && file.size > 25 * 1024 * 1024) return { blob: null, duration: null };
   const url = URL.createObjectURL(file);
   try {
-    if (isImage(file.type)) {
+    if (isImage(file.type) || isHeicFile(file)) {
       const img = new Image();
       img.src = url;
       await img.decode();

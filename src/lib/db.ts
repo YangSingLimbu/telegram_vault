@@ -44,6 +44,7 @@ export function dbReady(): Promise<void> {
         );
         ALTER TABLE files ADD COLUMN IF NOT EXISTS user_id INT REFERENCES users(id) ON DELETE CASCADE;
         ALTER TABLE files ADD COLUMN IF NOT EXISTS duration REAL;
+        ALTER TABLE files ADD COLUMN IF NOT EXISTS preview BYTEA;
         CREATE INDEX IF NOT EXISTS files_user_idx ON files(user_id, id DESC);
       `)
       .then(() => undefined)

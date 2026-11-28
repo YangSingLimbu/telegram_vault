@@ -49,7 +49,8 @@ export async function GET(req: NextRequest, ctx: { params: Promise<{ id: string 
     "Content-Length": String(end - start + 1),
     "Accept-Ranges": "bytes",
     "Content-Disposition": `${download ? "attachment" : "inline"}; filename*=UTF-8''${encodeURIComponent(f.name)}`,
-    "Cache-Control": "private, max-age=3600",
+    // Originals and videos are never kept in the browser's cache (privacy + phone storage).
+    "Cache-Control": "private, no-store",
   };
   if (partial) headers["Content-Range"] = `bytes ${start}-${end}/${size}`;
   return new Response(body, { status: partial ? 206 : 200, headers });

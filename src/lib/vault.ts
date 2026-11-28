@@ -3,12 +3,12 @@ import fs from "fs";
 import path from "path";
 import bigInt from "big-integer";
 import crypto from "crypto";
-import { Api, client as tgClient } from "telegram";
+import { Api } from "telegram";
 import { CHUNK, DB_BACKUP_EVERY_MS, config } from "./config";
 import { PartRow, q } from "./db";
 import { Bot, botOrder, forgetMessage, getMessage, withBot } from "./telegram";
+import { GrowingFile, messageIdFrom, uploadDocument } from "./uploader";
 
-const { CustomFile } = tgClient.uploads;
 
 // ----------------------------------------------------------------------------- upload jobs
 export type Job = {
@@ -33,53 +33,41 @@ async function forwardToBackup(b: Bot, mainMsgId: number): Promise<number> {
       fromPeer: b.main, toPeer: b.backup, id: [mainMsgId], randomId: [randomId], dropAuthor: true, silent: true,
     }),
   );
-  const updates = "updates" in res ? res.updates : [];
-  for (const u of updates) {
-    if (u instanceof Api.UpdateNewChannelMessage && u.message instanceof Api.Message) return u.message.id;
-  }
-  for (const u of updates) {
-    if (u instanceof Api.UpdateMessageID) return u.id;
-  }
-  throw new Error("forward succeeded but no message id returned");
+  return messageIdFrom(res);
 }
 
-export async function processUpload(jobId: string, userId: number, name: string, mime: string, partPaths: string[]) {
+/**
+ * Send an upload to Telegram. `parts` may still be growing on disk (the browser is still
+ * uploading); the uploader waits for bytes as needed, so both stages overlap.
+ */
+export async function processUpload(jobId: string, userId: number, name: string, mime: string, parts: GrowingFile[]) {
   const job = jobs.get(jobId)!;
-  const sent = partPaths.map(() => 0);
-  const sizes = partPaths.map((p) => fs.statSync(p).size);
+  const sent = parts.map(() => 0);
   job.status = "telegram";
 
-  const uploadPart = async (i: number, p: string) => {
-    const partName = partPaths.length === 1 ? name : `${name}.part${String(i + 1).padStart(3, "0")}`;
-    const msg = await withBot(async (b) => {
+  const uploadPart = async (i: number, src: GrowingFile) => {
+    const partName = parts.length === 1 ? name : `${name}.part${String(i + 1).padStart(3, "0")}`;
+    const mainId = await withBot(async (b) => {
       sent[i] = 0;
-      const res = await b.client.sendFile(b.main, {
-        file: new CustomFile(partName, sizes[i], p),
-        forceDocument: true,
-        caption: `${partName}\n#u${userId}`,
-        silent: true,
-        workers: 8,
-        progressCallback: (f: number) => {
-          sent[i] = Math.floor(f * sizes[i]);
-          job.sent = sent.reduce((a, c) => a + c, 0);
-        },
+      return uploadDocument(b, {
+        src, peer: b.main, fileName: partName, mime, caption: `${partName}\n#u${userId}`,
+        onProgress: (n) => { sent[i] = n; job.sent = sent.reduce((a, c) => a + c, 0); },
       });
-      return res;
     });
 
     let backupId: number | null = null;
     try {
-      backupId = await withBot((b) => forwardToBackup(b, msg.id));
+      backupId = await withBot((b) => forwardToBackup(b, mainId));
     } catch (e) {
       console.error(`[vault] backup copy failed for ${partName}:`, (e as Error)?.message || e);
     }
-    return { idx: i, size: sizes[i], main: msg.id, backup: backupId };
+    return { idx: i, size: src.size, main: mainId, backup: backupId };
   };
 
   try {
-    // Parts upload in parallel; round-robin gives each part a different bot.
-    const results = await Promise.all(partPaths.map((p, i) => uploadPart(i, p)));
-    const total = sizes.reduce((a, c) => a + c, 0);
+    // Parts (files > 1.9 GB) upload in parallel; round-robin gives each part a different bot.
+    const results = await Promise.all(parts.map((p, i) => uploadPart(i, p)));
+    const total = parts.reduce((a, p) => a + p.size, 0);
     const [{ id }] = await q<{ id: number }>(
       "INSERT INTO files(user_id, name, mime, size) VALUES($1,$2,$3,$4) RETURNING id",
       [userId, name, mime, total],
@@ -89,11 +77,17 @@ export async function processUpload(jobId: string, userId: number, name: string,
         [id, r.idx, r.size, r.main, r.backup]);
     }
     Object.assign(job, { status: "done", fileId: id, sent: total, backupOk: results.every((r) => r.backup) });
+    // Make the JPEG preview (HEIC / big photos) now from the local copy, so the first view is instant.
+    const { ensurePreview, needsPreview } = await import("./preview");
+    if (needsPreview(mime, name, total)) {
+      await ensurePreview(id, parts.length === 1 ? parts[0].path : undefined)
+        .catch((e) => console.error("[vault] preview failed:", (e as Error)?.message || e));
+    }
   } catch (e) {
-    console.error("[vault] upload failed:", e);
+    console.error("[vault] upload failed:", (e as Error)?.message || e);
     Object.assign(job, { status: "error", error: (e as Error)?.message || String(e) });
   } finally {
-    for (const p of partPaths) fs.promises.rm(p, { force: true }).catch(() => {});
+    for (const p of parts) fs.promises.rm(p.path, { force: true }).catch(() => {});
     setTimeout(() => jobs.delete(jobId), 60 * 60 * 1000);
   }
 }
@@ -185,19 +179,16 @@ export async function backupDatabase(): Promise<number> {
   const out = path.join(/*turbopackIgnore: true*/ config.tmpDir, name);
   try {
     await pgDump(out);
-    const size = fs.statSync(out).size;
-    const msg = await withBot((b) =>
-      b.client.sendFile(b.backup, {
-        file: new CustomFile(name, size, out),
-        forceDocument: true,
-        silent: true,
-        caption: `#vault_db_backup ${name}\nRestore: pg_restore --clean -d <DATABASE_URL> ${name}`,
-      }),
-    );
+    const src = new GrowingFile(out, fs.statSync(out).size);
+    src.finish();
+    const msgId = await withBot((b) => uploadDocument(b, {
+      src, peer: b.backup, fileName: name, mime: "application/octet-stream",
+      caption: `#vault_db_backup ${name}\nRestore: pg_restore --clean -d <DATABASE_URL> ${name}`,
+    }));
     await q("INSERT INTO meta(k, v) VALUES('last_db_backup', $1) ON CONFLICT(k) DO UPDATE SET v=$1",
       [String(Date.now())]);
-    console.log(`[vault] database backed up to backup channel (msg ${msg.id})`);
-    return msg.id;
+    console.log(`[vault] database backed up to backup channel (msg ${msgId})`);
+    return msgId;
   } finally {
     fs.promises.rm(out, { force: true }).catch(() => {});
   }
