@@ -1,0 +1,32 @@
+services:
+  db:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: telegram_vault
+      POSTGRES_USER: vault_user
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vault_user -d telegram_vault"]
+      interval: 5s
+      retries: 10
+
+  app:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      db:
+        condition: service_healthy
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://vault_user:${POSTGRES_PASSWORD}@db:5432/telegram_vault
+    ports:
+      - "127.0.0.1:3100:3000"   # only reachable on the VPS itself: point Caddy at localhost:3100
+    volumes:
+      - uploads_tmp:/app/data/tmp
+
+volumes:
+  pgdata:
+  uploads_tmp:
